@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GW2 Deco Move Tool</title>
+<style>
+  :root { --bg:#0f172a; --panel:#111827; --muted:#94a3b8; --text:#e5e7eb; --accent:#22c55e; }
+  body { margin:0; font-family:ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; background:linear-gradient(180deg,#0b1024,#0b122c 60%,#0f172a); color:var(--text); }
+  .wrap { max-width: 880px; margin: 40px auto; padding: 24px; background: #0b122caa; border: 1px solid #1f2937; border-radius: 16px; backdrop-filter: blur(6px); }
+  h1 { margin: 0 0 8px; font-size: 22px; }
+  p.sub { margin: 0 0 24px; color: var(--muted); }
+  .grid { display: grid; grid-template-columns: 180px 1fr 120px; gap: 12px; align-items: center; margin-bottom: 12px; }
+  .label { text-align: right; color: var(--muted); }
+  input[type="file"] { color: var(--text); }
+  .btn { background: var(--accent); border: none; color:#052e16; padding: 12px 16px; border-radius: 10px; font-weight: 700; cursor:pointer; }
+  .btn:disabled { opacity:.6; cursor:not-allowed; }
+  .status { margin-top: 18px; color: var(--muted); white-space: pre-wrap; }
+  .delta { margin-top: 6px; color:#cbd5e1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .footer { margin-top: 28px; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>GW2 Deco Move Tool</h1>
+    <p class="sub">This tool will let you move all decorations in a single XML file by simply uploading the Start and End location XML.<br/>No install needed; runs 100% in your browser!</p>
+
+    <div class="grid">
+      <div class="label">Decos XML:</div>
+      <input id="decos" type="file" accept=".xml" />
+      <button class="btn" id="clearDecos" type="button">Clear</button>
+
+      <div class="label">Start Location XML:</div>
+      <input id="start" type="file" accept=".xml" />
+      <button class="btn" id="clearStart" type="button">Clear</button>
+
+      <div class="label">End Location XML:</div>
+      <input id="end" type="file" accept=".xml" />
+      <button class="btn" id="clearEnd" type="button">Clear</button>
+    </div>
+    <div style="text-align: center;">
+        <button id="run" class="btn" type="button">Move Decos</button>
+        <div id="delta" class="delta"></div>
+        <div id="status" class="status"></div>
+    </div>
+
+    <div style="text-align: center;" class="footer">Tip: Start/End XML should each contain exactly one <code>&lt;prop&gt;</code> with a <code>pos</code> attribute.</div>
+  </div>
+
+<script>
+  const decosEl = document.getElementById('decos');
+  const startEl = document.getElementById('start');
+  const endEl   = document.getElementById('end');
+  const runBtn  = document.getElementById('run');
+  const status  = document.getElementById('status');
+  const deltaEl = document.getElementById('delta');
+
+  document.getElementById('clearDecos').onclick = () => (decosEl.value = '');
+  document.getElementById('clearStart').onclick = () => (startEl.value = '');
+  document.getElementById('clearEnd').onclick   = () => (endEl.value = '');
+
+  function readFileAsText(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = reject;
+      fr.readAsText(file);
+    });
+  }
+
+  function parseXML(text) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(text, "application/xml");
+    const err = doc.querySelector('parsererror');
+    if (err) {
+      throw new Error('XML parse error: ' + err.textContent.replace(/\s+/g, ' ').trim());
+    }
+    return doc;
+  }
+
+  function fmt3(vec) {
+    return `${vec[0].toFixed(6)} ${vec[1].toFixed(6)} ${vec[2].toFixed(6)}`;
+  }
+
+  function parseVec3(s) {
+    const parts = (s||'').trim().split(/\s+/);
+    if (parts.length !== 3) throw new Error('Invalid vec3: ' + s);
+    return parts.map(Number);
+  }
+
+  function getSinglePropPos(doc) {
+    const props = Array.from(doc.getElementsByTagName('prop'));
+    if (props.length === 0) throw new Error('No <prop> found.');
+    if (props.length > 1)  throw new Error('Expected exactly one <prop> in Start/End XML.');
+    const pos = props[0].getAttribute('pos');
+    if (!pos) throw new Error('<prop> missing "pos" attribute.');
+    return parseVec3(pos);
+  }
+
+  function addVec(a, b) { return [a[0]+b[0], a[1]+b[1], a[2]+b[2]]; }
+  function subVec(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+
+  function suggestMovedName(filename) {
+    const dot = filename.lastIndexOf('.');
+    if (dot > 0) return filename.slice(0, dot) + '_moved' + filename.slice(dot);
+    return filename + '_moved.xml';
+  }
+
+  async function computeAndMove() {
+    status.textContent = '';
+    deltaEl.textContent = '';
+
+    if (!decosEl.files[0]) return status.textContent = 'Please choose a Decos XML.';
+    if (!startEl.files[0]) return status.textContent = 'Please choose a Start Location XML.';
+    if (!endEl.files[0])   return status.textContent = 'Please choose an End Location XML.';
+
+    runBtn.disabled = true;
+
+    try {
+      const [decosTxt, startTxt, endTxt] = await Promise.all([
+        readFileAsText(decosEl.files[0]),
+        readFileAsText(startEl.files[0]),
+        readFileAsText(endEl.files[0])
+      ]);
+
+      const decosDoc = parseXML(decosTxt);
+      const startDoc = parseXML(startTxt);
+      const endDoc   = parseXML(endTxt);
+
+      const startPos = getSinglePropPos(startDoc);
+      const endPos   = getSinglePropPos(endDoc);
+      const delta    = subVec(endPos, startPos);
+
+      deltaEl.textContent = `Δpos = (${delta[0].toFixed(6)}, ${delta[1].toFixed(6)}, ${delta[2].toFixed(6)})`;
+
+      const props = Array.from(decosDoc.getElementsByTagName('prop'));
+      let updated = 0;
+      for (const prop of props) {
+        const posStr = prop.getAttribute('pos');
+        if (!posStr) continue;
+        const p = parseVec3(posStr);
+        const pNew = addVec(p, delta);
+        prop.setAttribute('pos', fmt3(pNew));
+        updated++;
+      }
+
+      // Serialize + download
+      const xmlOut = new XMLSerializer().serializeToString(decosDoc);
+      const blob = new Blob([xmlOut], { type: 'application/xml' });
+      const url = URL.createObjectURL(blob);
+
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = suggestMovedName(decosEl.files[0].name || 'Decos_moved.xml');
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      status.textContent = `Moved ${updated} props. Download started.`;
+    } catch (err) {
+      console.error(err);
+      status.textContent = 'Error: ' + err.message;
+    } finally {
+      runBtn.disabled = false;
+    }
+  }
+
+  runBtn.addEventListener('click', computeAndMove);
+</script>
+</body>
+</html>

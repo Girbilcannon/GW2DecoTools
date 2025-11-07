@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GW2 Deco Counter Tool</title>
+<style>
+  :root { --bg:#0f172a; --panel:#111827; --muted:#94a3b8; --text:#e5e7eb; --accent:#22c55e; }
+  body { margin:0; font-family:ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; background:linear-gradient(180deg,#0b1024,#0b122c 60%,#0f172a); color:var(--text); }
+  .wrap { max-width: 880px; margin: 40px auto; padding: 24px; background: #0b122caa; border: 1px solid #1f2937; border-radius: 16px; backdrop-filter: blur(6px); }
+  h1 { margin: 0 0 8px; font-size: 22px; }
+  p.sub { margin: 0 0 24px; color: var(--muted); }
+  .grid { display: grid; grid-template-columns: 180px 1fr 120px; gap: 12px; align-items: center; margin-bottom: 12px; }
+  .label { text-align: right; color: var(--muted); }
+  input[type="file"] { color: var(--text); }
+  .btn { background: var(--accent); border: none; color:#052e16; padding: 12px 16px; border-radius: 10px; font-weight: 700; cursor:pointer; }
+  .btn:disabled { opacity:.6; cursor:not-allowed; }
+  .status { margin-top: 18px; color: var(--muted); white-space: pre-wrap; }
+  .list { margin-top: 14px; padding: 12px; background: #1e293b; border-radius: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 420px; overflow-y:auto; white-space: pre; }
+  .buttons { display: flex; justify-content: center; gap: 18px; align-items: center; margin-top: 14px; }
+  .footer { margin-top: 28px; font-size: 12px; color: var(--muted); text-align:center; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>GW2 Deco Counter Tool</h1>
+    <p class="sub">This tool reads a <code>.xml</code> file and counts how many of each Decoration exists. It also allows you to download a spreadsheet-ready <code>.txt</code> file.</p>
+
+    <div class="grid">
+      <div class="label">Decos XML:</div>
+      <input id="file" type="file" accept=".xml" />
+      <button class="btn" id="clear" type="button">Clear</button>
+    </div>
+
+    <div class="buttons">
+      <button id="run" class="btn" type="button">Count Props</button>
+      <button id="download" class="btn" type="button" disabled>Download List</button>
+    </div>
+
+    <div id="status" class="status"></div>
+    <div id="list" class="list"></div>
+
+    <div style="text-align: center;" class="footer">Tip: The file must contain <code>&lt;prop name="..."&gt;</code> attributes for counting.
+  </div>
+
+<script>
+const fileInput = document.getElementById('file');
+const runBtn = document.getElementById('run');
+const clearBtn = document.getElementById('clear');
+const downloadBtn = document.getElementById('download');
+const status = document.getElementById('status');
+const listEl = document.getElementById('list');
+
+let lastOutput = '';
+
+clearBtn.onclick = () => {
+  fileInput.value = '';
+  listEl.textContent = '';
+  status.textContent = '';
+  downloadBtn.disabled = true;
+  lastOutput = '';
+};
+
+function readFileAsText(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = reject;
+    fr.readAsText(file);
+  });
+}
+
+function parseXML(text) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(text, "application/xml");
+  const err = doc.querySelector('parsererror');
+  if (err) throw new Error('XML parse error: ' + err.textContent);
+  return doc;
+}
+
+// Remove <c>...</c> whether literal or escaped (&lt;c&gt;...&lt;/c&gt;)
+function cleanName(name) {
+  let s = (name || '(unnamed)');
+
+  // 1) Strip ESCAPED <c>...</c> blocks: &lt;c ...&gt; ... &lt;/c&gt;
+  s = s.replace(/&lt;c[^&]*&gt;.*?&lt;\/c&gt;/gi, '');
+
+  // 2) Strip LITERAL <c>...</c> blocks: <c ...> ... </c>
+  s = s.replace(/<c[^>]*>.*?<\/c>/gi, '');
+
+  // 3) Remove any leftover standalone escaped or literal <c> / </c> tags
+  s = s.replace(/&lt;\/?c[^&]*&gt;/gi, '');
+  s = s.replace(/<\/?c[^>]*>/gi, '');
+
+  // 4) Final tidy-up
+  s = s.replace(/\s+/g, ' ').trim();
+  return s;
+}
+
+runBtn.onclick = async () => {
+  if (!fileInput.files[0]) {
+    status.textContent = "Please choose an XML file.";
+    return;
+  }
+
+  runBtn.disabled = true;
+  downloadBtn.disabled = true;
+  listEl.textContent = '';
+  status.textContent = 'Reading file...';
+
+  try {
+    const text = await readFileAsText(fileInput.files[0]);
+    const doc = parseXML(text);
+    const props = Array.from(doc.getElementsByTagName('prop'));
+
+    if (props.length === 0) {
+      status.textContent = 'No <prop> entries found.';
+      runBtn.disabled = false;
+      return;
+    }
+
+    const counts = new Map();
+    for (const p of props) {
+      const rawName = p.getAttribute('name') || '(unnamed)';
+      const name = cleanName(rawName);
+      counts.set(name, (counts.get(name) || 0) + 1);
+    }
+
+    const sorted = Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+
+    const maxCountLen = Math.max(...sorted.map(([_, count]) => String(count).length), 5);
+    const maxNameLen = Math.max(...sorted.map(([name]) => name.length), 4);
+    const separator = '-'.repeat(maxCountLen + maxNameLen + 6);
+
+    let output = `Count | Deco Name\n${separator}\n`;
+    for (const [name, count] of sorted) {
+      output += `${String(count).padStart(maxCountLen)} | ${name}\n`;
+    }
+    output += `${separator}\nTotal Decos: ${props.length}\nUnique Decos: ${sorted.length}\n`;
+
+    listEl.textContent = output;
+    lastOutput = output;
+    downloadBtn.disabled = false;
+    status.textContent = `Found ${props.length} total decos, ${sorted.length} unique decos.`;
+  } catch (err) {
+    status.textContent = 'Error: ' + err.message;
+  } finally {
+    runBtn.disabled = false;
+  }
+};
+
+downloadBtn.onclick = () => {
+  if (!lastOutput) return;
+  const blob = new Blob([lastOutput], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = (fileInput.files[0]?.name || 'Decos') + '_deco_count.txt';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+};
+</script>
+</body>
+</html>
